@@ -1,0 +1,192 @@
+name: Seal Build
+# Authored for the sealed build: upstream builds and tests on CircleCI only
+# (.circleci/config.yml). This translates its `build` (cimg/openjdk:21.0.2 +
+# shenandoahTest/zgcTest/zgcGenerationalTest), `build-jdk17` (17.0.11),
+# `build-jdk11` (11.0.22) and `docker-tests` jobs, scoped to micrometer-core.
+# The JDK 21.0.2 leg packages the jar (public MANIFEST: Created-By 21.0.2 Eclipse Adoptium).
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Gradle test task + selector, e.g. ":micrometer-core:test --tests FooTest" (empty = full suite)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.leg }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: build-jdk21
+            java: |
+              11
+              21.0.2
+            tasks: ':micrometer-core:test :micrometer-core:java11Test'
+            gc: true
+            package: true
+          - leg: build-jdk17
+            java: |
+              11
+              17.0.11
+            tasks: ':micrometer-core:test :micrometer-core:java11Test'
+          - leg: build-jdk11
+            java: '11.0.22'
+            tasks: ':micrometer-core:test :micrometer-core:java11Test'
+          - leg: docker-tests
+            java: |
+              11
+              21.0.2
+            tasks: ':micrometer-core:dockerTest'
+            docker: true
+    env:
+      GRADLE_OPTS: '-Dorg.gradle.jvmargs="-Xmx2048m -XX:+HeapDumpOnOutOfMemoryError"'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+          cache: gradle
+
+      - name: Allow testcontainers' Docker API version on the runner's dockerd
+        if: matrix.docker
+        run: |
+          sudo mkdir -p /etc/systemd/system/docker.service.d
+          printf '[Service]\nEnvironment=DOCKER_MIN_API_VERSION=1.24\n' | sudo tee /etc/systemd/system/docker.service.d/min-api.conf
+          sudo systemctl daemon-reload
+          sudo systemctl restart docker
+          docker version
+
+      - name: Write test-reporting init script
+        run: |
+          mkdir -p "$RUNNER_TEMP/seal-test-events"
+          cat > "$RUNNER_TEMP/test-report.gradle" <<'EOF'
+          def eventsDir = new File(System.getenv('RUNNER_TEMP'), 'seal-test-events')
+          allprojects {
+              tasks.withType(Test).configureEach { t ->
+                  t.testLogging {
+                      events 'failed', 'skipped'
+                      exceptionFormat 'full'
+                  }
+                  t.filter.failOnNoMatchingTests = false
+                  def out = new File(eventsDir, t.path.replace(':', '_') + '.tsv')
+                  t.afterTest { desc, result ->
+                      def msg = result.exception ? String.valueOf(result.exception.message).replaceAll('[\t\r\n]+', ' ') : ''
+                      synchronized (out) {
+                          out << [t.path, desc.className ?: '', desc.name ?: '', result.resultType, msg].join('\t') + '\n'
+                      }
+                  }
+                  t.afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println "TEST SUMMARY ${t.path}: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped (${result.resultType})"
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build and test
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          ARGS="--no-daemon --console=plain --stacktrace --no-build-cache -I $RUNNER_TEMP/test-report.gradle \
+            -Porg.gradle.java.installations.fromEnv=JAVA_HOME_11_X64 \
+            -Porg.gradle.java.installations.auto-download=false \
+            -Prelease.version=1.12.8 -Prelease.stage=final -Prelease.disableGitChecks=true -PcompatibleVersion=SKIP"
+          java -version
+          if [ -n "$TEST_FILTER" ]; then
+            ./gradlew $ARGS ${{ inputs.test-filter }}
+          else
+            ./gradlew $ARGS ${{ matrix.tasks }}
+            if [ "${{ matrix.gc }}" = "true" ]; then
+              ./gradlew $ARGS :micrometer-core:shenandoahTest
+              ./gradlew $ARGS :micrometer-core:zgcTest
+              ./gradlew $ARGS :micrometer-core:zgcGenerationalTest
+            fi
+          fi
+          if [ "${{ matrix.package }}" = "true" ]; then
+            ./gradlew $ARGS :micrometer-core:jar
+          fi
+
+      - name: Test report (per-test skips with reasons, flaky retries, totals)
+        if: always()
+        run: |
+          python3 - "$RUNNER_TEMP/seal-test-events" <<'EOF'
+          import glob, os, re, sys
+          ann = re.compile(r'@(Disabled\w*|Enabled\w*)\b.*|\bassume\w*\(.*')
+          src_cache = {}
+          def source(cls):
+              base = cls.split('$')[0].replace('.', '/')
+              if base not in src_cache:
+                  lines = []
+                  for s in glob.glob(f'**/src/*/java*/{base}.java', recursive=True) + glob.glob(f'**/src/*/kotlin/{base}.kt', recursive=True):
+                      lines += open(s, encoding='utf-8', errors='replace').read().splitlines()
+                  src_cache[base] = lines
+              return src_cache[base]
+          def reason_for(cls, name, msg):
+              if msg and msg != 'None':
+                  return msg
+              meth = re.split(r'[\[(]', name)[0].strip()
+              lines = source(cls)
+              for i, l in enumerate(lines):
+                  if re.search(r'\b' + re.escape(meth) + r'\s*\(', l) and not l.strip().startswith(('//', '*')):
+                      hits = [lines[j].strip() for j in range(max(0, i - 8), i) if ann.search(lines[j])]
+                      body = [lines[j].strip() for j in range(i, min(len(lines), i + 15)) if 'assume' in lines[j]]
+                      if hits or body:
+                          return 'source: ' + ' | '.join(hits + body)[:300]
+              cls_hits = [l.strip() for l in lines if re.match(r'\s*@(Disabled|Enabled)\w*', l)]
+              if cls_hits:
+                  return 'class-level: ' + ' | '.join(cls_hits[:2])[:300]
+              return 'skipped by JUnit condition (inherited test method from micrometer-test verification base class or dynamic assumption)'
+          results = {}
+          for f in sorted(glob.glob(os.path.join(sys.argv[1], '*.tsv'))):
+              for line in open(f, encoding='utf-8', errors='replace'):
+                  parts = line.rstrip('\n').split('\t')
+                  if len(parts) < 5:
+                      continue
+                  task, cls, name, rtype, msg = parts[:5]
+                  results.setdefault((task, cls, name), []).append((rtype, msg))
+          per_task = {}
+          skips, flaky, failed = [], [], []
+          for (task, cls, name), runs in sorted(results.items()):
+              final = runs[-1][0]
+              c = per_task.setdefault(task, {'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0})
+              c['total'] += 1
+              if final == 'SUCCESS':
+                  c['passed'] += 1
+                  n = sum(1 for r in runs if r[0] == 'FAILURE')
+                  if n:
+                      flaky.append(f'FLAKY TEST {task} {cls}.{name} -- failed {n}x, then passed on upstream develocity.testRetry')
+              elif final == 'SKIPPED':
+                  c['skipped'] += 1
+                  skips.append(f'SKIPPED {task} {cls}.{name} -- reason: {reason_for(cls, name, runs[-1][1])}')
+              else:
+                  c['failed'] += 1
+                  failed.append(f'FAILED {task} {cls}.{name}')
+          for s in flaky + failed + skips:
+              print(s)
+          tot = {'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0}
+          for task, c in sorted(per_task.items()):
+              print(f"TASK RESULTS {task}: {c['total']} tests, {c['passed']} passed, {c['failed']} failed, {c['skipped']} skipped")
+              for k in tot:
+                  tot[k] += c[k]
+          print(f"OVERALL TEST RESULTS: {tot['total']} tests, {tot['passed']} passed, {tot['failed']} failed, {tot['skipped']} skipped")
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        if: matrix.package
+        with:
+          name: micrometer-core-jar
+          path: micrometer-core/build/libs/micrometer-core-1.12.8.jar
+          if-no-files-found: error
